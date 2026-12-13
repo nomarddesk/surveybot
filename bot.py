@@ -1,7 +1,10 @@
+import os
 import asyncio
 import json
 import logging
+import warnings
 from pathlib import Path
+
 from telegram import (
     Update,
     InlineKeyboardButton,
@@ -9,6 +12,7 @@ from telegram import (
     KeyboardButton,
     ReplyKeyboardMarkup,
 )
+from telegram.warnings import PTBUserWarning
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -19,10 +23,17 @@ from telegram.ext import (
     filters,
 )
 
-# ---------- CONFIG ----------
-BOT_TOKEN = "YOUR_BOT_TOKEN_HERE"
-ADMIN_ID = 123456789                 # <-- your numeric Telegram user ID
+# ---------- CONFIG (Reads from Railway Environment Variables) ----------
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
+
+# Parse ADMIN_IDS in case you put multiple comma-separated IDs in Railway
+admin_env = os.environ.get("ADMIN_IDS", "0")
+ADMIN_IDS = [int(x.strip()) for x in admin_env.split(",") if x.strip().isdigit()]
+
 LINKS_FILE = Path("links.json")
+
+# Hide the "per_message" warning from the logs
+warnings.filterwarnings("ignore", category=PTBUserWarning)
 
 # Default links (admin can change them later)
 DEFAULT_LINKS = {
@@ -39,7 +50,9 @@ DEFAULT_LINKS = {
     WAIT_SMS_PROOF,
     SELECT_GIFT,
     WAIT_CONTACT,
-) = range(6)
+    ADMIN_MENU,
+    ADMIN_WAIT_URL
+) = range(8)
 
 # ---------- LOGGING ----------
 logging.basicConfig(
@@ -115,7 +128,7 @@ async def network_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     try:
         img_msg = await context.bot.send_photo(
             chat_id=query.message.chat_id,
-            photo="https://i.imgur.com/example.png",   # <-- replace with your image URL or file_id
+            photo="https://i.imgur.com/example.png",   # <-- REPLACE WITH YOUR IMAGE URL
             caption=example_caption,
         )
         asyncio.create_task(
@@ -175,13 +188,17 @@ async def receive_proof(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     user = update.effective_user
     photo = update.message.photo[-1]   # highest resolution
 
-    # Forward to admin
-    await context.bot.send_photo(
-        chat_id=ADMIN_ID,
-        photo=photo.file_id,
-        caption=f"📸 Proof from {user.full_name} (@{user.username})\n"
-                f"Network: {context.user_data.get('network', 'unknown')}",
-    )
+    # Forward to all admins
+    for admin_id in ADMIN_IDS:
+        try:
+            await context.bot.send_photo(
+                chat_id=admin_id,
+                photo=photo.file_id,
+                caption=f"📸 Proof from {user.full_name} (@{user.username})\n"
+                        f"Network: {context.user_data.get('network', 'unknown')}",
+            )
+        except Exception as e:
+            logger.error(f"Failed to send proof to admin {admin_id}: {e}")
 
     await update.message.reply_text(
         "🎉 Congratulations! We are verifying you…"
@@ -198,11 +215,15 @@ async def receive_sms_proof(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     user = update.effective_user
     photo = update.message.photo[-1]
 
-    await context.bot.send_photo(
-        chat_id=ADMIN_ID,
-        photo=photo.file_id,
-        caption=f"📨 SMS proof from {user.full_name} (@{user.username})",
-    )
+    for admin_id in ADMIN_IDS:
+        try:
+            await context.bot.send_photo(
+                chat_id=admin_id,
+                photo=photo.file_id,
+                caption=f"📨 SMS proof from {user.full_name} (@{user.username})",
+            )
+        except Exception as e:
+            logger.error(f"Failed to send SMS proof to admin {admin_id}: {e}")
 
     await update.message.reply_text(
         "✅ Your reward is on its way!\n\n"
@@ -250,11 +271,16 @@ async def receive_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     phone = contact.phone_number if contact else "not provided"
 
     # Forward contact to admin
-    await context.bot.send_message(
-        chat_id=ADMIN_ID,
-        text=f"📞 Contact from {update.effective_user.full_name}: {phone}\n"
-             f"Gift: {context.user_data.get('gift', 'unknown')}",
-    )
+    for admin_id in ADMIN_IDS:
+        try:
+            await context.bot.send_message(
+                chat_id=admin_id,
+                text=f"📞 Contact from {update.effective_user.full_name} (@{update.effective_user.username}):\n"
+                     f"Phone: {phone}\n"
+                     f"Gift: {context.user_data.get('gift', 'unknown')}",
+            )
+        except Exception as e:
+            logger.error(f"Failed to send contact to admin {admin_id}: {e}")
 
     await update.message.reply_text(
         "✅ Thank you! Your details have been received.\n\n"
@@ -284,7 +310,7 @@ async def send_reminder(context: ContextTypes.DEFAULT_TYPE):
 # ---------- ADMIN PANEL ----------
 async def admin_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Only the admin can use /admin."""
-    if update.effective_user.id != ADMIN_ID:
+    if update.effective_user.id not in ADMIN_IDS:
         await update.message.reply_text("⛔ You are not authorised.")
         return ConversationHandler.END
 
@@ -299,7 +325,7 @@ async def admin_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
         "🛠 **Admin Panel** – choose which link to edit:",
         reply_markup=reply_markup,
     )
-    return 0   # state for admin conversation
+    return ADMIN_MENU
 
 async def admin_edit_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Admin pressed a network button – ask for new URL."""
@@ -316,7 +342,7 @@ async def admin_edit_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     await query.edit_message_text(
         f"✏️ Send the new **{network.upper()}** link (URL)."
     )
-    return 1   # waiting for URL
+    return ADMIN_WAIT_URL
 
 async def admin_save_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Save the new URL sent by admin."""
@@ -338,6 +364,10 @@ async def admin_save_link(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 # ---------- MAIN ----------
 def main() -> None:
+    if not BOT_TOKEN:
+        logger.error("BOT_TOKEN environment variable is missing!")
+        return
+        
     application = Application.builder().token(BOT_TOKEN).build()
 
     # ---- User conversation ----
@@ -370,8 +400,8 @@ def main() -> None:
     admin_conv = ConversationHandler(
         entry_points=[CommandHandler("admin", admin_start)],
         states={
-            0: [CallbackQueryHandler(admin_edit_choice, pattern="^(edit_|admin_done)")],
-            1: [MessageHandler(filters.TEXT & ~filters.COMMAND, admin_save_link)],
+            ADMIN_MENU: [CallbackQueryHandler(admin_edit_choice, pattern="^(edit_|admin_done)")],
+            ADMIN_WAIT_URL: [MessageHandler(filters.TEXT & ~filters.COMMAND, admin_save_link)],
         },
         fallbacks=[CommandHandler("cancel", lambda u, c: ConversationHandler.END)],
     )
@@ -379,7 +409,7 @@ def main() -> None:
     application.add_handler(user_conv)
     application.add_handler(admin_conv)
 
-    logger.info("Bot is running…")
+    logger.info("Bot is running...")
     application.run_polling()
 
 if __name__ == "__main__":
