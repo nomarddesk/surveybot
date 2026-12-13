@@ -23,6 +23,7 @@ from telegram.ext import (
     ContextTypes,
     filters,
 )
+import telegram.error
 
 # ---------- CONFIG ----------
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
@@ -121,7 +122,12 @@ async def network_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     context.user_data["network"] = network
     offer_url = links.get(f"{network}_1", "#")
 
-    await query.edit_message_text(f"✅ Network Locked: **{network.upper()}**\n\n⏳ Loading Task 1...")
+    # Catch BadRequest if user taps twice or message was deleted
+    try:
+        await query.edit_message_text(f"✅ Network Locked: **{network.upper()}**\n\n⏳ Loading Task 1...")
+    except telegram.error.BadRequest:
+        await context.bot.send_message(chat_id=query.message.chat_id, text=f"✅ Network Locked: **{network.upper()}**\n\n⏳ Loading Task 1...")
+    
     await asyncio.sleep(1)
 
     await context.bot.send_message(
@@ -179,7 +185,12 @@ async def countdown_offer_1(context: ContextTypes.DEFAULT_TYPE, chat_id: int, ur
 async def ask_for_proof_1(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     await query.answer()
-    await query.edit_message_text("📤 Upload your **SMS confirmation screenshot** for Task 1.")
+    
+    try:
+        await query.edit_message_text("📤 Upload your **SMS confirmation screenshot** for Task 1.")
+    except telegram.error.BadRequest:
+        await context.bot.send_message(chat_id=query.message.chat_id, text="📤 Upload your **SMS confirmation screenshot** for Task 1.")
+        
     return WAIT_PROOF_1
 
 async def receive_proof_1(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -197,10 +208,12 @@ async def receive_proof_1(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         except Exception as e:
             logger.error(f"Failed to send proof to admin {admin_id}: {e}")
 
-    # 10-second verification delay
     msg = await update.message.reply_text("⏳ **Verifying Task 1 submission...** Please wait.")
     await asyncio.sleep(5)
-    await msg.edit_text("⏳ **Verifying Task 1...** Cross-checking with network provider.")
+    try:
+        await msg.edit_text("⏳ **Verifying Task 1...** Cross-checking with network provider.")
+    except Exception:
+        pass
     await asyncio.sleep(5)
 
     task_2_url = links.get(f"{network}_2", "#")
@@ -220,10 +233,17 @@ async def start_task_2(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     network = context.user_data.get("network", "unknown")
     offer_url = links.get(f"{network}_2", "#")
 
-    await query.edit_message_text(
-        f"🔗 **TASK 2 LINK:** {offer_url}\n\n"
-        "⚠️ **Note:** Same as before, ensure you have airtime balance to verify."
-    )
+    try:
+        await query.edit_message_text(
+            f"🔗 **TASK 2 LINK:** {offer_url}\n\n"
+            "⚠️ **Note:** Same as before, ensure you have airtime balance to verify."
+        )
+    except telegram.error.BadRequest:
+        await context.bot.send_message(
+            chat_id=query.message.chat_id,
+            text=f"🔗 **TASK 2 LINK:** {offer_url}\n\n"
+            "⚠️ **Note:** Same as before, ensure you have airtime balance to verify."
+        )
     
     asyncio.create_task(countdown_offer_2(context, query.message.chat_id, offer_url))
     return SHOW_OFFER_2
@@ -257,7 +277,12 @@ async def countdown_offer_2(context: ContextTypes.DEFAULT_TYPE, chat_id: int, ur
 async def ask_for_proof_2(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     await query.answer()
-    await query.edit_message_text("📤 Upload your **SMS confirmation screenshot** for Task 2.")
+    
+    try:
+        await query.edit_message_text("📤 Upload your **SMS confirmation screenshot** for Task 2.")
+    except telegram.error.BadRequest:
+        await context.bot.send_message(chat_id=query.message.chat_id, text="📤 Upload your **SMS confirmation screenshot** for Task 2.")
+        
     return WAIT_PROOF_2
 
 async def receive_proof_2(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -295,10 +320,18 @@ async def gift_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
     choice = "Cash" if query.data == "gift_cash" else "Airtime"
     context.user_data["gift"] = choice
 
-    await query.edit_message_text(
-        f"🎁 You chose **{choice}**.\n\n"
-        "Please share your mobile number so we can credit your reward."
-    )
+    try:
+        await query.edit_message_text(
+            f"🎁 You chose **{choice}**.\n\n"
+            "Please share your mobile number so we can credit your reward."
+        )
+    except telegram.error.BadRequest:
+        await context.bot.send_message(
+            chat_id=query.message.chat_id,
+            text=f"🎁 You chose **{choice}**.\n\n"
+            "Please share your mobile number so we can credit your reward."
+        )
+
     contact_button = KeyboardButton("📞 Share my number", request_contact=True)
     reply_markup = ReplyKeyboardMarkup([[contact_button]], one_time_keyboard=True, resize_keyboard=True)
     await query.message.reply_text("Tap the button below to share your number 👇", reply_markup=reply_markup)
@@ -383,12 +416,20 @@ async def admin_edit_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     await query.answer()
 
     if query.data == "admin_done":
-        await query.edit_message_text("✅ Admin panel closed.")
+        try:
+            await query.edit_message_text("✅ Admin panel closed.")
+        except telegram.error.BadRequest:
+            pass
         return ConversationHandler.END
 
     link_key = query.data.replace("edit_", "")
     context.user_data["admin_edit_link"] = link_key
-    await query.edit_message_text(f"✏️ Send the new URL for **{link_key.replace('_', ' ').upper()}**.")
+    
+    try:
+        await query.edit_message_text(f"✏️ Send the new URL for **{link_key.replace('_', ' ').upper()}**.")
+    except telegram.error.BadRequest:
+        await context.bot.send_message(chat_id=query.message.chat_id, text=f"✏️ Send the new URL for **{link_key.replace('_', ' ').upper()}**.")
+        
     return ADMIN_WAIT_URL
 
 async def admin_save_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
