@@ -34,7 +34,6 @@ LINKS_FILE = Path("links.json")
 USERS_FILE = Path("users.json")
 warnings.filterwarnings("ignore", category=PTBUserWarning)
 
-# Setup for Task 1 and Task 2 per network
 DEFAULT_LINKS = {
     "mtn_1": "https://example.com/mtn-task1",
     "mtn_2": "https://example.com/mtn-task2",
@@ -44,8 +43,8 @@ DEFAULT_LINKS = {
     "airtel_2": "https://example.com/airtel-task2",
 }
 
-# ⚠️ REPLACE WITH THE DIRECT URL OF THE CREDIT ALERT IMAGE
-REMINDER_IMAGE_URL = "https://i.imgur.com/your_image.png" 
+# ⚠️ YOUR RAW GITHUB IMAGE LINKS
+REMINDER_IMAGE_URL = "https://raw.githubusercontent.com/nomarddesk/surveybot/main/reference_images/ChatGPT%20Image%20Dec%2013%2C%202026%2C%2007_49_37%20PM.png"
 
 REMINDER_TEXT = (
     "💰 **We give away a total of NGN1,000,000 daily!**\n\n"
@@ -132,9 +131,9 @@ async def network_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     
     try:
         media_group = [
-            InputMediaPhoto(media="https://i.imgur.com/example1.png", caption="Step 1: Verify"),
-            InputMediaPhoto(media="https://i.imgur.com/example2.png", caption="Step 2: Success"),
-            InputMediaPhoto(media="https://i.imgur.com/example3.png", caption="Step 3: SMS Proof")
+            InputMediaPhoto(media="https://raw.githubusercontent.com/nomarddesk/surveybot/main/reference_images/subscription_page_example.png", caption="Step 1: Verify your number"),
+            InputMediaPhoto(media="https://raw.githubusercontent.com/nomarddesk/surveybot/main/reference_images/success_page_example.png", caption="Step 2: Success page"),
+            InputMediaPhoto(media="https://raw.githubusercontent.com/nomarddesk/surveybot/main/reference_images/sms_proof_example.png", caption="Step 3: SMS Proof")
         ]
         await context.bot.send_media_group(chat_id=query.message.chat_id, media=media_group)
     except Exception as e:
@@ -188,7 +187,6 @@ async def receive_proof_1(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     photo = update.message.photo[-1]
     network = context.user_data.get('network', 'unknown')
 
-    # Send to Admin
     for admin_id in ADMIN_IDS:
         try:
             await context.bot.send_photo(
@@ -199,13 +197,12 @@ async def receive_proof_1(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         except Exception as e:
             logger.error(f"Failed to send proof to admin {admin_id}: {e}")
 
-    # Airdrop Vibe: Fake 10-second verification
+    # 10-second verification delay
     msg = await update.message.reply_text("⏳ **Verifying Task 1 submission...** Please wait.")
     await asyncio.sleep(5)
     await msg.edit_text("⏳ **Verifying Task 1...** Cross-checking with network provider.")
     await asyncio.sleep(5)
 
-    # 10 Seconds later: Offer Task 2
     task_2_url = links.get(f"{network}_2", "#")
     keyboard = [[InlineKeyboardButton("🚀 COMPLETE BONUS TASK TO VERIFY INSTANTLY", callback_data="start_task_2")]]
     
@@ -268,7 +265,6 @@ async def receive_proof_2(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     photo = update.message.photo[-1]
     network = context.user_data.get('network', 'unknown')
 
-    # Send to Admin
     for admin_id in ADMIN_IDS:
         try:
             await context.bot.send_photo(
@@ -329,7 +325,6 @@ async def receive_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         "You will receive a confirmation message once your reward is processed."
     )
 
-    # 🕒 2-hour reminder
     job_queue = context.application.job_queue
     job_queue.run_once(
         send_2hr_reminder,
