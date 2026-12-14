@@ -13,6 +13,7 @@ from telegram import (
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
 )
+from telegram.constants import ChatAction
 from telegram.warnings import PTBUserWarning
 from telegram.ext import (
     Application,
@@ -42,12 +43,6 @@ AIRTEL_TASK_1 = os.environ.get("AIRTEL_TASK_1", "https://example.com")
 AIRTEL_TASK_2 = os.environ.get("AIRTEL_TASK_2", "https://example.com")
 
 REMINDER_IMAGE_URL = "https://raw.githubusercontent.com/nomarddesk/surveybot/main/reference_images/ChatGPT%20Image%20Dec%2013%2C%202026%2C%2007_49_37%20PM.png"
-
-REMINDER_TEXT = (
-    "💰 We give away a total of NGN1,000,000 daily!\n\n"
-    "Enter for a chance to win now for free. No charges apply. "
-    "Just verify your network with us to get started."
-)
 
 # ---------- STATE CONSTANTS ----------
 (
@@ -105,6 +100,43 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         ]
     ]
     msg2 = await update.message.reply_text("Choose your network 👇", reply_markup=InlineKeyboardMarkup(keyboard))
+    context.user_data["msgs_to_delete"].extend([msg1.message_id, msg2.message_id])
+    return SELECT_NETWORK
+
+async def start_mission_from_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Triggered when user clicks 'Start New Mission' on a reminder."""
+    query = update.callback_query
+    await query.answer()
+    chat_id = query.message.chat_id
+    
+    # Reset user data
+    context.user_data.clear()
+    context.user_data["msgs_to_delete"] = []
+    
+    # Try to delete the reminder image
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
+
+    msg1 = await context.bot.send_message(
+        chat_id=chat_id,
+        text="🚀 Welcome back to the Daily Airdrop Mission!\n\n"
+             "You are one step away to earn up to NGN300,000.\n"
+             "Select your network to begin Task 1:"
+    )
+    keyboard = [
+        [
+            InlineKeyboardButton("🟡 MTN", callback_data="net_mtn"),
+            InlineKeyboardButton("🟢 GLO", callback_data="net_glo"),
+            InlineKeyboardButton("🔴 AIRTEL", callback_data="net_airtel"),
+        ]
+    ]
+    msg2 = await context.bot.send_message(
+        chat_id=chat_id,
+        text="Choose your network 👇",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
     context.user_data["msgs_to_delete"].extend([msg1.message_id, msg2.message_id])
     return SELECT_NETWORK
 
@@ -193,7 +225,6 @@ async def ask_for_proof_1(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await query.answer()
     chat_id = query.message.chat_id
     
-    # 🧹 CLEAN CHAT before asking for proof
     await clean_previous_messages(context, chat_id)
     
     msg = await context.bot.send_message(chat_id=chat_id, text="📤 Upload your SMS confirmation screenshot for Task 1.")
@@ -392,11 +423,33 @@ async def receive_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 # ---------- REMINDER JOBS ----------
 async def trigger_reminder(chat_id, context):
     try:
+        # 1. "hi,"
+        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+        await asyncio.sleep(1)
+        await context.bot.send_message(chat_id=chat_id, text="hi,")
+        await asyncio.sleep(2)
+
+        # 2. "hello,"
+        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+        await context.bot.send_message(chat_id=chat_id, text="hello,")
+        await asyncio.sleep(2)
+
+        # 3. "you have one more change"
+        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+        await context.bot.send_message(chat_id=chat_id, text="you have one more chance") # Fixed spelling to "chance"
+        await asyncio.sleep(2)
+
+        # 4. "verify your number now."
+        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+        await context.bot.send_message(chat_id=chat_id, text="verify your number now.")
+        await asyncio.sleep(2)
+
+        # 5. Send the image with the button
         await context.bot.send_photo(
             chat_id=chat_id,
             photo=REMINDER_IMAGE_URL,
-            caption=REMINDER_TEXT,
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🚀 Start New Mission", callback_data="net_mtn")]])
+            caption="💰 We give away a total of NGN1,000,000 daily!\n\nEnter for a chance to win now for free. No charges apply.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🚀 Start New Mission", callback_data="restart_mission")]])
         )
     except Exception as e:
         logger.error(f"Failed to send reminder: {e}")
@@ -405,7 +458,6 @@ async def send_2hr_reminder(context: ContextTypes.DEFAULT_TYPE):
     job = context.job
     await trigger_reminder(job.chat_id, context)
 
-# --- TEST COMMAND FOR REMINDER ---
 async def cmd_test_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Testing the reminder now...")
     await trigger_reminder(update.effective_chat.id, context)
@@ -430,7 +482,10 @@ def main() -> None:
     application = Application.builder().token(BOT_TOKEN).build()
 
     user_conv = ConversationHandler(
-        entry_points=[CommandHandler("start", start)],
+        entry_points=[
+            CommandHandler("start", start),
+            CallbackQueryHandler(start_mission_from_reminder, pattern="^restart_mission$")
+        ],
         states={
             SELECT_NETWORK: [CallbackQueryHandler(network_chosen, pattern="^net_")],
             SHOW_OFFER_1: [CallbackQueryHandler(ask_for_proof_1, pattern="^done_task_1$")],
@@ -444,7 +499,6 @@ def main() -> None:
     )
 
     application.add_handler(user_conv)
-    # Add test command
     application.add_handler(CommandHandler("test_reminder", cmd_test_reminder))
 
     job_queue = application.job_queue
