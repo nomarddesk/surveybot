@@ -11,6 +11,7 @@ from telegram import (
     InlineKeyboardMarkup,
     KeyboardButton,
     ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
 )
 from telegram.warnings import PTBUserWarning
 from telegram.ext import (
@@ -33,14 +34,10 @@ ADMIN_IDS = [int(x.strip()) for x in admin_env.split(",") if x.strip().isdigit()
 USERS_FILE = Path("users.json")
 warnings.filterwarnings("ignore", category=PTBUserWarning)
 
-# ---------- LINKS FROM RAILWAY ENV VARIABLES ----------
-# You will set these in Railway -> Variables
 MTN_TASK_1 = os.environ.get("MTN_TASK_1", "https://example.com")
 MTN_TASK_2 = os.environ.get("MTN_TASK_2", "https://example.com")
-
 GLO_TASK_1 = os.environ.get("GLO_TASK_1", "https://example.com")
 GLO_TASK_2 = os.environ.get("GLO_TASK_2", "https://example.com")
-
 AIRTEL_TASK_1 = os.environ.get("AIRTEL_TASK_1", "https://example.com")
 AIRTEL_TASK_2 = os.environ.get("AIRTEL_TASK_2", "https://example.com")
 
@@ -79,11 +76,23 @@ def save_user(user_id: int):
     with open(USERS_FILE, "w", encoding="utf-8") as f:
         json.dump(list(users), f)
 
+# ---------- CLEAN CHAT HELPER ----------
+async def clean_previous_messages(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
+    """Deletes old messages to keep the chat clean."""
+    msgs = context.user_data.get("msgs_to_delete", [])
+    for msg_id in msgs:
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
+        except Exception:
+            pass
+    context.user_data["msgs_to_delete"] = []
+
 # ---------- USER FLOW ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     save_user(update.effective_user.id)
+    context.user_data["msgs_to_delete"] = []
     
-    await update.message.reply_text(
+    msg1 = await update.message.reply_text(
         "🚀 Welcome to the Daily Airdrop Mission!\n\n"
         "You are one step away to earn up to NGN300,000.\n"
         "Select your network to begin Task 1:"
@@ -95,17 +104,18 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
             InlineKeyboardButton("🔴 AIRTEL", callback_data="net_airtel"),
         ]
     ]
-    await update.message.reply_text("Choose your network 👇", reply_markup=InlineKeyboardMarkup(keyboard))
+    msg2 = await update.message.reply_text("Choose your network 👇", reply_markup=InlineKeyboardMarkup(keyboard))
+    context.user_data["msgs_to_delete"].extend([msg1.message_id, msg2.message_id])
     return SELECT_NETWORK
 
 async def network_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     await query.answer()
+    chat_id = query.message.chat_id
 
     network = query.data.replace("net_", "")
     context.user_data["network"] = network
 
-    # Get the correct Task 1 link based on network
     if network == "mtn":
         offer_url = MTN_TASK_1
     elif network == "glo":
@@ -113,38 +123,44 @@ async def network_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     else:
         offer_url = AIRTEL_TASK_1
 
-    try:
-        await query.edit_message_text(f"✅ Network Locked: {network.upper()}\n\n⏳ Loading Task 1...")
-    except telegram.error.BadRequest:
-        await context.bot.send_message(chat_id=query.message.chat_id, text=f"✅ Network Locked: {network.upper()}\n\n⏳ Loading Task 1...")
+    # Clean up the network selection buttons
+    await clean_previous_messages(context, chat_id)
+
+    msg1 = await context.bot.send_message(chat_id=chat_id, text=f"✅ Network Locked: {network.upper()}\n\n⏳ Loading Task 1...")
+    context.user_data["msgs_to_delete"].append(msg1.message_id)
     
     await asyncio.sleep(1)
 
-    await context.bot.send_message(
-        chat_id=query.message.chat_id,
-        text="📸 How to complete this mission:\n1. Click the link and verify.\n2. Confirm the subscription.\n3. Upload the SMS proof here.\n\nPlease wait for the images..."
+    msg2 = await context.bot.send_message(
+        chat_id=chat_id,
+        text="📸 How to complete this mission:\n1. Click the link and verify.\n2. Confirm the subscription.\n3. Upload the SMS proof here."
     )
+    context.user_data["msgs_to_delete"].append(msg2.message_id)
     
-    # Send images one by one with 4-second delay
     try:
-        await context.bot.send_photo(chat_id=query.message.chat_id, photo="https://raw.githubusercontent.com/nomarddesk/surveybot/main/reference_images/subscription_page_example.png", caption="Step 1: Verify your number")
+        p1 = await context.bot.send_photo(chat_id=chat_id, photo="https://raw.githubusercontent.com/nomarddesk/surveybot/main/reference_images/subscription_page_example.png", caption="Step 1: Verify your number")
+        context.user_data["msgs_to_delete"].append(p1.message_id)
         await asyncio.sleep(4)
-        await context.bot.send_photo(chat_id=query.message.chat_id, photo="https://raw.githubusercontent.com/nomarddesk/surveybot/main/reference_images/success_page_example.png", caption="Step 2: Success page")
+        
+        p2 = await context.bot.send_photo(chat_id=chat_id, photo="https://raw.githubusercontent.com/nomarddesk/surveybot/main/reference_images/success_page_example.png", caption="Step 2: Success page")
+        context.user_data["msgs_to_delete"].append(p2.message_id)
         await asyncio.sleep(4)
-        await context.bot.send_photo(chat_id=query.message.chat_id, photo="https://raw.githubusercontent.com/nomarddesk/surveybot/main/reference_images/sms_proof_example.png", caption="Step 3: SMS Proof")
+        
+        p3 = await context.bot.send_photo(chat_id=chat_id, photo="https://raw.githubusercontent.com/nomarddesk/surveybot/main/reference_images/sms_proof_example.png", caption="Step 3: SMS Proof")
+        context.user_data["msgs_to_delete"].append(p3.message_id)
         await asyncio.sleep(2)
     except Exception as e:
         logger.warning(f"Could not send images: {e}")
 
-    # Send Task 1 Button
     keyboard = [[InlineKeyboardButton("👉 START TASK 1 NOW", url=offer_url)]]
-    await context.bot.send_message(
-        chat_id=query.message.chat_id,
+    msg3 = await context.bot.send_message(
+        chat_id=chat_id,
         text="⚠️ Note: Ensure you have up to NGN250 airtime balance for verification.\n\nClick the button below to open your Task 1 link:",
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
+    context.user_data["msgs_to_delete"].append(msg3.message_id)
 
-    asyncio.create_task(countdown_offer_1(context, query.message.chat_id, offer_url))
+    asyncio.create_task(countdown_offer_1(context, chat_id, offer_url))
     return SHOW_OFFER_1
 
 async def countdown_offer_1(context: ContextTypes.DEFAULT_TYPE, chat_id: int, url: str):
@@ -154,6 +170,7 @@ async def countdown_offer_1(context: ContextTypes.DEFAULT_TYPE, chat_id: int, ur
         text="⏳ Task 1 Ending Soon:\nTime remaining: 30s",
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
+    context.user_data["msgs_to_delete"].append(msg.message_id)
     
     for i in range(29, -1, -1):
         await asyncio.sleep(1)
@@ -169,27 +186,25 @@ async def countdown_offer_1(context: ContextTypes.DEFAULT_TYPE, chat_id: int, ur
             reply_markup=InlineKeyboardMarkup(keyboard_done),
         )
     except Exception:
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text="⏰ Time is up!\n\nIf you have the SMS confirmation, click below to submit it.",
-            reply_markup=InlineKeyboardMarkup(keyboard_done),
-        )
+        pass
 
 async def ask_for_proof_1(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     await query.answer()
+    chat_id = query.message.chat_id
     
-    try:
-        await query.edit_message_text("📤 Upload your SMS confirmation screenshot for Task 1.")
-    except telegram.error.BadRequest:
-        await context.bot.send_message(chat_id=query.message.chat_id, text="📤 Upload your SMS confirmation screenshot for Task 1.")
-        
+    # 🧹 CLEAN CHAT before asking for proof
+    await clean_previous_messages(context, chat_id)
+    
+    msg = await context.bot.send_message(chat_id=chat_id, text="📤 Upload your SMS confirmation screenshot for Task 1.")
+    context.user_data["msgs_to_delete"].append(msg.message_id)
     return WAIT_PROOF_1
 
 async def receive_proof_1(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     user = update.effective_user
     photo = update.message.photo[-1]
     network = context.user_data.get('network', 'unknown')
+    chat_id = update.effective_chat.id
 
     for admin_id in ADMIN_IDS:
         try:
@@ -201,6 +216,8 @@ async def receive_proof_1(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         except Exception as e:
             logger.error(f"Failed to send proof to admin {admin_id}: {e}")
 
+    await clean_previous_messages(context, chat_id)
+    
     msg = await update.message.reply_text("⏳ Verifying Task 1 submission... Please wait.")
     await asyncio.sleep(5)
     try:
@@ -209,7 +226,6 @@ async def receive_proof_1(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         pass
     await asyncio.sleep(5)
 
-    # Get Task 2 link
     if network == "mtn":
         task_2_url = MTN_TASK_2
     elif network == "glo":
@@ -219,16 +235,18 @@ async def receive_proof_1(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     keyboard = [[InlineKeyboardButton("🚀 COMPLETE BONUS TASK TO VERIFY INSTANTLY", callback_data="start_task_2")]]
     
-    await update.message.reply_text(
+    msg = await update.message.reply_text(
         "⚠️ Verification Pending: High traffic detected on Task 1.\n\n"
         "To bypass the queue and secure your reward instantly, you must complete this quick Bonus Task (Task 2).",
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
+    context.user_data["msgs_to_delete"].append(msg.message_id)
     return SHOW_OFFER_2
 
 async def start_task_2(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     await query.answer()
+    chat_id = query.message.chat_id
     
     network = context.user_data.get("network", "unknown")
     
@@ -239,21 +257,17 @@ async def start_task_2(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     else:
         offer_url = AIRTEL_TASK_2
 
-    keyboard = [[InlineKeyboardButton("👉 START TASK 2 NOW", url=offer_url)]]
+    await clean_previous_messages(context, chat_id)
 
-    try:
-        await query.edit_message_text(
-            "⚠️ Note: Same as before, ensure you have airtime balance to verify.\n\nClick the button below to open your Task 2 link:",
-            reply_markup=InlineKeyboardMarkup(keyboard)
-        )
-    except telegram.error.BadRequest:
-        await context.bot.send_message(
-            chat_id=query.message.chat_id,
-            text="⚠️ Note: Same as before, ensure you have airtime balance to verify.\n\nClick the button below to open your Task 2 link:",
-            reply_markup=InlineKeyboardMarkup(keyboard)
-        )
-    
-    asyncio.create_task(countdown_offer_2(context, query.message.chat_id, offer_url))
+    keyboard = [[InlineKeyboardButton("👉 START TASK 2 NOW", url=offer_url)]]
+    msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text="⚠️ Note: Same as before, ensure you have airtime balance to verify.\n\nClick the button below to open your Task 2 link:",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    context.user_data["msgs_to_delete"].append(msg.message_id)
+
+    asyncio.create_task(countdown_offer_2(context, chat_id, offer_url))
     return SHOW_OFFER_2
 
 async def countdown_offer_2(context: ContextTypes.DEFAULT_TYPE, chat_id: int, url: str):
@@ -263,6 +277,7 @@ async def countdown_offer_2(context: ContextTypes.DEFAULT_TYPE, chat_id: int, ur
         text="⏳ Bonus Task Ending Soon:\nTime remaining: 30s",
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
+    context.user_data["msgs_to_delete"].append(msg.message_id)
     
     for i in range(29, -1, -1):
         await asyncio.sleep(1)
@@ -278,27 +293,24 @@ async def countdown_offer_2(context: ContextTypes.DEFAULT_TYPE, chat_id: int, ur
             reply_markup=InlineKeyboardMarkup(keyboard_done),
         )
     except Exception:
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text="⏰ Time is up!\n\nIf you have the SMS confirmation for Task 2, click below.",
-            reply_markup=InlineKeyboardMarkup(keyboard_done),
-        )
+        pass
 
 async def ask_for_proof_2(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     await query.answer()
+    chat_id = query.message.chat_id
     
-    try:
-        await query.edit_message_text("📤 Upload your SMS confirmation screenshot for Task 2.")
-    except telegram.error.BadRequest:
-        await context.bot.send_message(chat_id=query.message.chat_id, text="📤 Upload your SMS confirmation screenshot for Task 2.")
-        
+    await clean_previous_messages(context, chat_id)
+    
+    msg = await context.bot.send_message(chat_id=chat_id, text="📤 Upload your SMS confirmation screenshot for Task 2.")
+    context.user_data["msgs_to_delete"].append(msg.message_id)
     return WAIT_PROOF_2
 
 async def receive_proof_2(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     user = update.effective_user
     photo = update.message.photo[-1]
     network = context.user_data.get('network', 'unknown')
+    chat_id = update.effective_chat.id
 
     for admin_id in ADMIN_IDS:
         try:
@@ -309,6 +321,8 @@ async def receive_proof_2(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
         except Exception as e:
             logger.error(f"Failed to send proof to admin {admin_id}: {e}")
+
+    await clean_previous_messages(context, chat_id)
 
     await update.message.reply_text("✅ Both tasks received! We are finalizing your reward...")
     await asyncio.sleep(2)
@@ -336,11 +350,7 @@ async def gift_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
             "Please share your mobile number so we can credit your reward."
         )
     except telegram.error.BadRequest:
-        await context.bot.send_message(
-            chat_id=query.message.chat_id,
-            text=f"🎁 You chose {choice}.\n\n"
-            "Please share your mobile number so we can credit your reward."
-        )
+        pass
 
     contact_button = KeyboardButton("📞 Share my number", request_contact=True)
     reply_markup = ReplyKeyboardMarkup([[contact_button]], one_time_keyboard=True, resize_keyboard=True)
@@ -362,33 +372,43 @@ async def receive_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         except Exception as e:
             logger.error(f"Failed to send contact to admin {admin_id}: {e}")
 
+    # Remove the reply keyboard (Share Button) immediately
     await update.message.reply_text(
         "✅ Thank you! Your details have been received.\n\n"
         "⏳ We will verify your submission within 24 hours. "
-        "You will receive a confirmation message once your reward is processed."
+        "You will receive a confirmation message once your reward is processed.",
+        reply_markup=ReplyKeyboardRemove()
     )
 
     job_queue = context.application.job_queue
     job_queue.run_once(
         send_2hr_reminder,
-        when=2 * 3600,
+        when=2 * 3600,  # 2 hours
         chat_id=update.effective_chat.id,
         name=f"reminder_{update.effective_chat.id}",
     )
     return ConversationHandler.END
 
 # ---------- REMINDER JOBS ----------
-async def send_2hr_reminder(context: ContextTypes.DEFAULT_TYPE):
-    job = context.job
+async def trigger_reminder(chat_id, context):
     try:
         await context.bot.send_photo(
-            chat_id=job.chat_id,
+            chat_id=chat_id,
             photo=REMINDER_IMAGE_URL,
             caption=REMINDER_TEXT,
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🚀 Start New Mission", callback_data="net_mtn")]])
         )
     except Exception as e:
-        logger.error(f"Failed to send 2hr reminder: {e}")
+        logger.error(f"Failed to send reminder: {e}")
+
+async def send_2hr_reminder(context: ContextTypes.DEFAULT_TYPE):
+    job = context.job
+    await trigger_reminder(job.chat_id, context)
+
+# --- TEST COMMAND FOR REMINDER ---
+async def cmd_test_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Testing the reminder now...")
+    await trigger_reminder(update.effective_chat.id, context)
 
 async def daily_broadcast(context: ContextTypes.DEFAULT_TYPE):
     users = load_users()
@@ -396,12 +416,7 @@ async def daily_broadcast(context: ContextTypes.DEFAULT_TYPE):
     
     for user_id in users:
         try:
-            await context.bot.send_photo(
-                chat_id=user_id,
-                photo=REMINDER_IMAGE_URL,
-                caption=REMINDER_TEXT,
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🚀 Start New Mission", callback_data="net_mtn")]])
-            )
+            await trigger_reminder(user_id, context)
             await asyncio.sleep(0.1)
         except Exception:
             pass
@@ -429,6 +444,8 @@ def main() -> None:
     )
 
     application.add_handler(user_conv)
+    # Add test command
+    application.add_handler(CommandHandler("test_reminder", cmd_test_reminder))
 
     job_queue = application.job_queue
     if job_queue:
