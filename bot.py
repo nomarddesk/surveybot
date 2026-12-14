@@ -73,7 +73,6 @@ def save_user(user_id: int):
 
 # ---------- CLEAN CHAT HELPER ----------
 async def clean_previous_messages(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
-    """Deletes old messages to keep the chat clean."""
     msgs = context.user_data.get("msgs_to_delete", [])
     for msg_id in msgs:
         try:
@@ -109,11 +108,9 @@ async def start_mission_from_reminder(update: Update, context: ContextTypes.DEFA
     await query.answer()
     chat_id = query.message.chat_id
     
-    # Reset user data
     context.user_data.clear()
     context.user_data["msgs_to_delete"] = []
     
-    # Try to delete the reminder image
     try:
         await query.message.delete()
     except Exception:
@@ -155,7 +152,6 @@ async def network_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     else:
         offer_url = AIRTEL_TASK_1
 
-    # Clean up the network selection buttons
     await clean_previous_messages(context, chat_id)
 
     msg1 = await context.bot.send_message(chat_id=chat_id, text=f"✅ Network Locked: {network.upper()}\n\n⏳ Loading Task 1...")
@@ -436,7 +432,7 @@ async def trigger_reminder(chat_id, context):
 
         # 3. "you have one more change"
         await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
-        await context.bot.send_message(chat_id=chat_id, text="you have one more chance") # Fixed spelling to "chance"
+        await context.bot.send_message(chat_id=chat_id, text="you have one more change")
         await asyncio.sleep(2)
 
         # 4. "verify your number now."
@@ -473,6 +469,14 @@ async def daily_broadcast(context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
+# ---------- ERROR HANDLER ----------
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log the error and optionally notify the user."""
+    if isinstance(context.error, telegram.error.Conflict):
+        logger.warning("⚠️ 409 Conflict: Two bot instances are running! Please stop the extra bot.")
+    else:
+        logger.error(msg="Exception while handling an update:", exc_info=context.error)
+
 # ---------- MAIN ----------
 def main() -> None:
     if not BOT_TOKEN:
@@ -500,6 +504,9 @@ def main() -> None:
 
     application.add_handler(user_conv)
     application.add_handler(CommandHandler("test_reminder", cmd_test_reminder))
+    
+    # Register the error handler to catch 409 Conflicts gracefully
+    application.add_error_handler(error_handler)
 
     job_queue = application.job_queue
     if job_queue:
