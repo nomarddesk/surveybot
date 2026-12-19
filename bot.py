@@ -1,519 +1,548 @@
-import os
-import asyncio
+"""One-minute Telegram channel verification. Run one instance with persistent SQLite storage."""
+import http.client
 import json
 import logging
-import warnings
+import math
+import os
+import re
+import secrets
+import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
-from telegram import (
-    Update,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    KeyboardButton,
-    ReplyKeyboardMarkup,
-    ReplyKeyboardRemove,
-)
-from telegram.constants import ChatAction
-from telegram.warnings import PTBUserWarning
-from telegram.ext import (
-    Application,
-    CommandHandler,
-    CallbackQueryHandler,
-    MessageHandler,
-    ConversationHandler,
-    ContextTypes,
-    filters,
-)
-import telegram.error
+VERIFY_SECONDS = 60
+WARNING_SECONDS = 30
+BUTTON = "✅ Soy humano"
+PROMPT = ("¿Eres una persona real o una cuenta falsa?\n\n"
+          "Pulsa «Soy humano» para seguir disfrutando del contenido de nuestro canal. "
+          "Si no confirmas en 60 segundos, te expulsaremos automáticamente del canal.")
+log = logging.getLogger("verify_gate")
 
-# ---------- CONFIG ----------
-BOT_TOKEN = os.environ.get("BOT_TOKEN")
 
-admin_env = os.environ.get("ADMIN_IDS", "0")
-ADMIN_IDS = [int(x.strip()) for x in admin_env.split(",") if x.strip().isdigit()]
+class ApiError(Exception):
+    def __init__(self, code, description, retry_after=0):
+        super().__init__(description)
+        self.code = code
+        self.description = description
+        self.retry_after = retry_after
 
-USERS_FILE = Path("users.json")
-warnings.filterwarnings("ignore", category=PTBUserWarning)
 
-MTN_TASK_1 = os.environ.get("MTN_TASK_1", "https://example.com")
-MTN_TASK_2 = os.environ.get("MTN_TASK_2", "https://example.com")
-GLO_TASK_1 = os.environ.get("GLO_TASK_1", "https://example.com")
-GLO_TASK_2 = os.environ.get("GLO_TASK_2", "https://example.com")
-AIRTEL_TASK_1 = os.environ.get("AIRTEL_TASK_1", "https://example.com")
-AIRTEL_TASK_2 = os.environ.get("AIRTEL_TASK_2", "https://example.com")
+def subscriber(member):
+    return (member["status"] == "member" or
+            (member["status"] == "restricted" and member.get("is_member", False)))
 
-REMINDER_IMAGE_URL = "https://raw.githubusercontent.com/nomarddesk/surveybot/main/reference_images/ChatGPT%20Image%20Dec%2013%2C%202026%2C%2007_49_37%20PM.png"
 
-# ---------- STATE CONSTANTS ----------
-(
-    SELECT_NETWORK,
-    SHOW_OFFER_1,
-    WAIT_PROOF_1,
-    SHOW_OFFER_2,
-    WAIT_PROOF_2,
-    SELECT_GIFT,
-    WAIT_CONTACT
-) = range(7)
+def staff(member):
+    return member["status"] in ("creator", "administrator")
 
-logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
-logger = logging.getLogger(__name__)
 
-# ---------- FILE STORAGE (USERS) ----------
-def load_users() -> set:
-    if USERS_FILE.exists():
-        with open(USERS_FILE, "r", encoding="utf-8") as f:
-            return set(json.load(f))
-    return set()
+class Gate:
+    def __init__(self, db, api, channel_id, invite_link="", now=time.time, *, handle_requests=False):
+        self.db = db
+        self.db.row_factory = sqlite3.Row
+        self.api = api
+        self.channel_id = channel_id
+        self.invite_link = invite_link
+        self.now = now
+        self.handle_requests = handle_requests
+        with db:
+            db.execute("""CREATE TABLE IF NOT EXISTS attempts (
+                user_id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL, token TEXT NOT NULL,
+                dm_id INTEGER NOT NULL, request_date INTEGER, awaiting_join INTEGER NOT NULL,
+                deadline REAL, verified INTEGER NOT NULL DEFAULT 0,
+                action TEXT NOT NULL, next_try REAL
+            )""")
+            db.execute("CREATE INDEX IF NOT EXISTS due ON attempts(next_try)")
 
-def save_user(user_id: int):
-    users = load_users()
-    users.add(user_id)
-    with open(USERS_FILE, "w", encoding="utf-8") as f:
-        json.dump(list(users), f)
+    def write(self, sql, *args):
+        with self.db:
+            self.db.execute(sql, args)
 
-# ---------- CLEAN CHAT HELPER ----------
-async def clean_previous_messages(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
-    msgs = context.user_data.get("msgs_to_delete", [])
-    for msg_id in msgs:
+    def attempt(self, uid):
+        return self.db.execute("SELECT * FROM attempts WHERE user_id=?", (uid,)).fetchone()
+
+    def remove(self, uid):
+        self.write("DELETE FROM attempts WHERE user_id=?", uid)
+
+    def schedule(self, uid, action, when):
+        self.write("UPDATE attempts SET action=?, next_try=? WHERE user_id=?", action, when, uid)
+
+    def begin(self, uid, event_id, dm_id, request_date=None):
+        row = self.attempt(uid)
+        if row and row["event_id"] == event_id:
+            return
+        self.write("""INSERT OR REPLACE INTO attempts
+                      (user_id,event_id,token,dm_id,request_date,awaiting_join,action,next_try)
+                      VALUES (?,?,?,?,?,?,'send',?)""",
+                   uid, event_id, secrets.token_urlsafe(18), dm_id, request_date,
+                   int(request_date is not None), self.now())
+        self.advance(self.attempt(uid))
+
+    def membership(self, event, event_id):
+        old, new = event["old_chat_member"], event["new_chat_member"]
+        uid = new["user"]["id"]
+        if event["chat"]["id"] != self.channel_id or new["user"]["is_bot"]:
+            return
+        if not subscriber(new):
+            self.remove(uid)
+            return
+        if subscriber(old) or staff(old):
+            return
+        row = self.attempt(uid)
+        if (row and row["awaiting_join"] and row["deadline"] is not None
+                and event["date"] <= row["request_date"] + 300):
+            # The pre-approval DM already belongs to this admission.
+            action, when = row["action"], row["next_try"]
+            if action == "warn_request":
+                action = "warn"  # An admin admitted them before the reminder.
+            elif action == "approve":
+                action, when = ("done", None) if row["verified"] else ("expire", row["deadline"])
+            self.write("""UPDATE attempts SET awaiting_join=0, event_id=?,
+                          action=?, next_try=? WHERE user_id=?""", event_id, action, when, uid)
+        else:
+            invite = event.get("invite_link", {})
+            log.info("Received chat_member for %s (via_join_request=%s, creates_join_request=%s). "
+                     "Attempting post-join text DM", uid, event.get("via_join_request", "unknown"),
+                     invite.get("creates_join_request", "unknown"))
+            self.begin(uid, event_id, uid)
+
+    def advance(self, row):
+        """Run one durable job. A temporary API failure reschedules only this user."""
+        action, uid = row["action"], row["user_id"]
         try:
-            await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
-        except Exception:
-            pass
-    context.user_data["msgs_to_delete"] = []
+            if action == "send":
+                if row["awaiting_join"] and (
+                    not self.handle_requests or self.now() >= row["request_date"] + 300
+                ):
+                    self.write("UPDATE attempts SET action='unreachable', next_try=NULL WHERE user_id=?", uid)
+                    log.info("Request for %s awaits admin review", uid)
+                    return
+                keyboard = {"inline_keyboard": [[
+                    {"text": BUTTON, "callback_data": "v:" + row["token"]}
+                ]]}
+                message = self.api("sendMessage", chat_id=row["dm_id"], text=PROMPT,
+                                   reply_markup=keyboard)
+                until = self.now() + VERIFY_SECONDS
+                self.write("UPDATE attempts SET deadline=?, action=?, next_try=? WHERE user_id=?",
+                           until, "warn_request" if row["awaiting_join"] else "warn",
+                           until - WARNING_SECONDS, uid)
+                log.info("Sent verification to user %s (text and button)", uid)
+                self.attach_countdown(row["dm_id"], message["message_id"], keyboard)
+            elif action in ("warn", "warn_request"):
+                self.warn(row)
+            elif action == "approve":
+                if not row["verified"] and self.now() >= row["deadline"]:
+                    self.schedule(uid, "expire_request", self.now())
+                    self.advance(self.attempt(uid))
+                    return
+                if self.handle_requests and self.now() < row["request_date"] + 300:
+                    self.api("approveChatJoinRequest", chat_id=self.channel_id, user_id=uid)
+                    log.info("Approved join request for %s", uid)
+                else:
+                    log.info("Request for %s awaits admin review", uid)
+                self.after_approval(row)
+            elif action in ("expire", "expire_request"):
+                member = self.api("getChatMember", chat_id=self.channel_id, user_id=uid)
+                if subscriber(member):
+                    self.api("banChatMember", chat_id=self.channel_id, user_id=uid)
+                    log.info("Banned unverified subscriber %s", uid)
+                elif (action == "expire_request" and member["status"] == "left"
+                      and self.handle_requests and self.now() < row["request_date"] + 300):
+                    # The worker missed the entire warning/admission window.
+                    try:
+                        self.api("declineChatJoinRequest", chat_id=self.channel_id, user_id=uid)
+                    except ApiError as error:
+                        if error.code != 400:
+                            raise
+                        log.info("Telegram could not decline the expired request for %s: %s",
+                                 uid, error.description)
+                self.remove(uid)
+        except ApiError as error:
+            if error.code in (401, 409):
+                raise
+            operation = action
+            if action == "send":
+                operation = "Join-request text DM" if row["awaiting_join"] else "Post-join text DM"
+            log.warning("%s for %s: Telegram %s (%s)", operation, uid, error.code, error.description)
+            if action == "send" and error.code in (400, 403):
+                self.write("UPDATE attempts SET action='unreachable', next_try=NULL WHERE user_id=?", uid)
+            elif action == "approve" and error.code in (400, 403):
+                # Another admin may already have processed the request.
+                self.after_approval(row)
+            else:
+                retry_at = self.now() + max(error.retry_after, 5 if error.code != 403 else 300)
+                if action == "approve" and not row["verified"]:
+                    retry_at = min(retry_at, row["deadline"])
+                self.write("UPDATE attempts SET next_try=? WHERE user_id=?", retry_at, uid)
 
-# ---------- USER FLOW ----------
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    save_user(update.effective_user.id)
-    context.user_data["msgs_to_delete"] = []
-    
-    msg1 = await update.message.reply_text(
-        "🚀 Welcome to the Daily Airdrop Mission!\n\n"
-        "You are one step away to earn up to NGN300,000.\n"
-        "Select your network to begin Task 1:"
-    )
-    keyboard = [
-        [
-            InlineKeyboardButton("🟡 MTN", callback_data="net_mtn"),
-            InlineKeyboardButton("🟢 GLO", callback_data="net_glo"),
-            InlineKeyboardButton("🔴 AIRTEL", callback_data="net_airtel"),
-        ]
-    ]
-    msg2 = await update.message.reply_text("Choose your network 👇", reply_markup=InlineKeyboardMarkup(keyboard))
-    context.user_data["msgs_to_delete"].extend([msg1.message_id, msg2.message_id])
-    return SELECT_NETWORK
-
-async def start_mission_from_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Triggered when user clicks 'Start New Mission' on a reminder."""
-    query = update.callback_query
-    await query.answer()
-    chat_id = query.message.chat_id
-    
-    context.user_data.clear()
-    context.user_data["msgs_to_delete"] = []
-    
-    try:
-        await query.message.delete()
-    except Exception:
-        pass
-
-    msg1 = await context.bot.send_message(
-        chat_id=chat_id,
-        text="🚀 Welcome back to the Daily Airdrop Mission!\n\n"
-             "You are one step away to earn up to NGN300,000.\n"
-             "Select your network to begin Task 1:"
-    )
-    keyboard = [
-        [
-            InlineKeyboardButton("🟡 MTN", callback_data="net_mtn"),
-            InlineKeyboardButton("🟢 GLO", callback_data="net_glo"),
-            InlineKeyboardButton("🔴 AIRTEL", callback_data="net_airtel"),
-        ]
-    ]
-    msg2 = await context.bot.send_message(
-        chat_id=chat_id,
-        text="Choose your network 👇",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-    context.user_data["msgs_to_delete"].extend([msg1.message_id, msg2.message_id])
-    return SELECT_NETWORK
-
-async def network_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query = update.callback_query
-    await query.answer()
-    chat_id = query.message.chat_id
-
-    network = query.data.replace("net_", "")
-    context.user_data["network"] = network
-
-    if network == "mtn":
-        offer_url = MTN_TASK_1
-    elif network == "glo":
-        offer_url = GLO_TASK_1
-    else:
-        offer_url = AIRTEL_TASK_1
-
-    await clean_previous_messages(context, chat_id)
-
-    msg1 = await context.bot.send_message(chat_id=chat_id, text=f"✅ Network Locked: {network.upper()}\n\n⏳ Loading Task 1...")
-    context.user_data["msgs_to_delete"].append(msg1.message_id)
-    
-    await asyncio.sleep(1)
-
-    msg2 = await context.bot.send_message(
-        chat_id=chat_id,
-        text="📸 How to complete this mission:\n1. Click the link and verify.\n2. Confirm the subscription.\n3. Upload the SMS proof here."
-    )
-    context.user_data["msgs_to_delete"].append(msg2.message_id)
-    
-    try:
-        p1 = await context.bot.send_photo(chat_id=chat_id, photo="https://raw.githubusercontent.com/nomarddesk/surveybot/main/reference_images/subscription_page_example.png", caption="Step 1: Verify your number")
-        context.user_data["msgs_to_delete"].append(p1.message_id)
-        await asyncio.sleep(4)
-        
-        p2 = await context.bot.send_photo(chat_id=chat_id, photo="https://raw.githubusercontent.com/nomarddesk/surveybot/main/reference_images/success_page_example.png", caption="Step 2: Success page")
-        context.user_data["msgs_to_delete"].append(p2.message_id)
-        await asyncio.sleep(4)
-        
-        p3 = await context.bot.send_photo(chat_id=chat_id, photo="https://raw.githubusercontent.com/nomarddesk/surveybot/main/reference_images/sms_proof_example.png", caption="Step 3: SMS Proof")
-        context.user_data["msgs_to_delete"].append(p3.message_id)
-        await asyncio.sleep(2)
-    except Exception as e:
-        logger.warning(f"Could not send images: {e}")
-
-    keyboard = [[InlineKeyboardButton("👉 START TASK 1 NOW", url=offer_url)]]
-    msg3 = await context.bot.send_message(
-        chat_id=chat_id,
-        text="⚠️ Note: Ensure you have up to NGN250 airtime balance for verification.\n\nClick the button below to open your Task 1 link:",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-    context.user_data["msgs_to_delete"].append(msg3.message_id)
-
-    asyncio.create_task(countdown_offer_1(context, chat_id, offer_url))
-    return SHOW_OFFER_1
-
-async def countdown_offer_1(context: ContextTypes.DEFAULT_TYPE, chat_id: int, url: str):
-    keyboard = [[InlineKeyboardButton("🚀 Go to Task 1 Link", url=url)]]
-    msg = await context.bot.send_message(
-        chat_id=chat_id,
-        text="⏳ Task 1 Ending Soon:\nTime remaining: 30s",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-    context.user_data["msgs_to_delete"].append(msg.message_id)
-    
-    for i in range(29, -1, -1):
-        await asyncio.sleep(1)
+    def attach_countdown(self, chat_id, message_id, keyboard):
+        # The prompt is already usable and its deadline is saved. A failed edit
+        # must never trigger another DM, reset the timer or mark the user unreachable.
         try:
-            await msg.edit_text(text=f"⏳ Task 1 Ending Soon:\nTime remaining: {i}s", reply_markup=InlineKeyboardMarkup(keyboard))
-        except Exception:
-            break 
+            self.api("editMessageMedia", chat_id=chat_id, message_id=message_id,
+                     media={"type": "animation", "media": "attach://animation", "caption": PROMPT},
+                     reply_markup=keyboard)
+        except ApiError as error:
+            log.warning("Countdown edit failed for %s (Telegram %s, %s). "
+                        "Text verification is active.", chat_id, error.code, error.description)
+        else:
+            log.info("Attached countdown for %s", chat_id)
 
-    keyboard_done = [[InlineKeyboardButton("📸 I HAVE COMPLETED TASK 1", callback_data="done_task_1")]]
-    try:
-        await msg.edit_text(
-            text="⏰ Time is up!\n\nIf you have the SMS confirmation, click below to submit it.",
-            reply_markup=InlineKeyboardMarkup(keyboard_done),
+    def after_approval(self, row):
+        action = "done" if row["verified"] else "expire"
+        self.write("UPDATE attempts SET action=?, next_try=? WHERE user_id=?", action,
+                   None if row["verified"] else row["deadline"], row["user_id"])
+
+    def warn(self, row):
+        uid = row["user_id"]
+        remaining = math.ceil(row["deadline"] - self.now())
+        pending_request = row["action"] == "warn_request"
+        if remaining <= 0:
+            self.schedule(uid, "expire_request" if pending_request else "expire", self.now())
+            self.advance(self.attempt(uid))
+            return
+        # Persist the next step first. A restart or an ambiguous network error
+        # must not cause a second copy of the warning or reset the deadline.
+        self.schedule(uid, "approve" if pending_request else "expire",
+                      self.now() if pending_request else row["deadline"])
+        interval = f"Quedan {remaining} segundos" if remaining != 1 else "Queda 1 segundo"
+        try:
+            self.api("sendMessage", chat_id=row["dm_id"],
+                     text=f"⚠️ {interval}. Pulsa «Soy humano» en el mensaje anterior "
+                          "para seguir en el canal.")
+            log.info("Sent verification warning to user %s", uid)
+        except ApiError as error:
+            if error.code in (401, 409):
+                raise
+            log.warning("Warning DM for %s: Telegram %s (%s)", uid, error.code, error.description)
+            retry_at = self.now() + max(error.retry_after, 1)
+            if error.code == 429 and retry_at < row["deadline"]:
+                self.schedule(uid, row["action"], retry_at)
+                return
+        if pending_request:
+            self.advance(self.attempt(uid))
+
+    def expire(self):
+        # Bound each batch so callbacks continue getting a turn during a large influx.
+        due = self.db.execute("""SELECT * FROM attempts WHERE next_try<=?
+                                 ORDER BY next_try LIMIT 20""", (self.now(),)).fetchall()
+        for row in due:
+            self.advance(row)
+
+    def feedback(self, method, **params):
+        # A dismissed alert or uneditable DM must not roll back verification.
+        try:
+            self.api(method, **params)
+        except ApiError as error:
+            if error.code in (401, 409):
+                raise
+            log.warning("%s feedback failed: Telegram %s", method, error.code)
+
+    def callback(self, query):
+        uid = query["from"]["id"]
+        row = self.attempt(uid)
+        data = query.get("data", "")
+        if not data.startswith("v:"):
+            return
+        valid = row and data[2:] == row["token"] and row["deadline"] is not None
+        confirmed = False
+        if not valid:
+            answer = "Este botón ya no está activo para tu cuenta."
+        elif row["verified"]:
+            answer = "Tu cuenta ya está verificada."
+            confirmed = True
+        elif self.now() >= row["deadline"]:
+            answer = "Se ha agotado el plazo de 60 segundos."
+        else:
+            approve = row["action"] in ("warn_request", "approve")
+            self.write("UPDATE attempts SET verified=1, action=?, next_try=? WHERE user_id=?",
+                       "approve" if approve else "done", self.now() if approve else None, uid)
+            answer = "✅ Tu cuenta está verificada."
+            confirmed = True
+            log.info("User %s verified", uid)
+        self.feedback("answerCallbackQuery", callback_query_id=query["id"], text=answer, show_alert=True)
+        if confirmed and not row["verified"] and row["action"] in ("warn_request", "approve"):
+            self.advance(self.attempt(uid))
+        message = query.get("message")
+        if confirmed and message and message["chat"]["id"] == row["dm_id"]:
+            if "animation" in message or "caption" in message:
+                self.feedback("editMessageCaption", chat_id=row["dm_id"],
+                              message_id=message["message_id"], caption="✅ Verificación completada.")
+            else:  # Buttons on text prompts sent before this version still work.
+                self.feedback("editMessageText", chat_id=row["dm_id"],
+                              message_id=message["message_id"], text="✅ Verificación completada.")
+
+    def start(self, message):
+        command = message.get("text", "").split(maxsplit=1)
+        if message["chat"]["type"] != "private" or not command or command[0] != "/start":
+            return
+        uid = message["from"]["id"]
+        row = self.attempt(uid)
+        if row and row["action"] == "unreachable" and not row["awaiting_join"]:
+            try:
+                member = self.api("getChatMember", chat_id=self.channel_id, user_id=uid)
+            except ApiError as error:
+                if error.code not in (400, 403):
+                    raise
+                log.warning("Membership lookup for %s failed: Telegram %s", uid, error.code)
+                self.feedback("sendMessage", chat_id=uid,
+                              text="Pide a un administrador del canal que compruebe tu suscripción.")
+                return
+            if subscriber(member):
+                self.write("UPDATE attempts SET action='send', dm_id=?, next_try=? WHERE user_id=?",
+                           uid, self.now(), uid)
+                self.advance(self.attempt(uid))
+                return
+            self.remove(uid)
+            row = None
+        extra = {}
+        if row and row["verified"]:
+            text = "Tu cuenta ya está verificada para este canal."
+        elif row and row["deadline"] is not None:
+            text = ("Pulsa el botón de verificación en el mensaje anterior."
+                    if self.now() < row["deadline"] else "Se ha agotado el plazo de verificación.")
+        elif row and row["awaiting_join"]:
+            text = "Tu solicitud está pendiente. Si necesitas ayuda, contacta con un administrador del canal."
+        elif self.invite_link:
+            text = "Abre la invitación al canal y vuelve a este chat para verificar tu cuenta."
+            extra["reply_markup"] = {"inline_keyboard": [[{"text": "Abrir invitación", "url": self.invite_link}]]}
+        else:
+            text = "Abre la invitación del administrador y vuelve a este chat para verificar tu cuenta."
+        self.feedback("sendMessage", chat_id=uid, text=text, **extra)
+
+    def handle(self, update):
+        if "chat_member" in update:
+            self.membership(update["chat_member"], update["update_id"])
+        elif "chat_join_request" in update:
+            req = update["chat_join_request"]
+            if req["chat"]["id"] != self.channel_id or req["from"]["is_bot"]:
+                return
+            uid = req["from"]["id"]
+            if not self.handle_requests:
+                log.info("Ignored chat_join_request for %s because AUTO_APPROVE_REQUESTS=false", uid)
+                return
+            if "query_id" in req:
+                log.warning("Received join-request query for %s; use an ordinary approval-required invite "
+                            "without assigning this bot as a special join-request processor", uid)
+                return
+            log.info("Received chat_join_request for %s", uid)
+            self.begin(uid, update["update_id"], req["user_chat_id"], req["date"])
+        elif "callback_query" in update:
+            self.callback(update["callback_query"])
+        elif "message" in update:
+            self.start(update["message"])
+
+
+class Telegram:
+    def __init__(self, token, countdown_path=None):
+        self.token = token
+        path = Path(countdown_path) if countdown_path else Path(__file__).with_name("cuenta_atras.mp4")
+        try:
+            self.countdown = path.read_bytes()
+        except OSError:
+            self.countdown = None
+        if not self.countdown:
+            log.warning("Countdown file unavailable at %s. Using text verification.", path)
+        self.animation_id = None
+
+    def __call__(self, method, **params):
+        if method != "editMessageMedia" or params["media"]["media"] != "attach://animation":
+            return self._request(method, params)
+        if not self.countdown:
+            raise ApiError(0, "cuenta_atras.mp4 unavailable")
+        if self.animation_id:
+            media = {**params["media"], "media": self.animation_id}
+            try:
+                return self._request(method, {**params, "media": media})
+            except ApiError as error:
+                invalid_id = ("wrong file identifier", "wrong remote file identifier", "invalid file id",
+                              "invalid file_id", "file_id_invalid", "file_reference_expired",
+                              "file reference expired")
+                if error.code != 400 or not any(s in error.description.lower() for s in invalid_id):
+                    raise
+                self.animation_id = None
+        message = self._request(method, params, upload_animation=True)
+        self.animation_id = message.get("animation", {}).get("file_id")
+        return message
+
+    def animation_form(self, params):
+        boundary = secrets.token_hex(24)
+        parts = []
+        for name, value in params.items():
+            field = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+                         f'{field}\r\n'.encode("utf-8"))
+        parts.extend([
+            f'--{boundary}\r\nContent-Disposition: form-data; name="animation"; '
+            'filename="cuenta_atras.mp4"\r\nContent-Type: video/mp4\r\n\r\n'.encode("ascii"),
+            self.countdown,
+            f'\r\n--{boundary}--\r\n'.encode("ascii")
+        ])
+        return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+    def _request(self, method, params, *, upload_animation=False):
+        if upload_animation:
+            body, content_type = self.animation_form(params)
+        else:
+            body, content_type = json.dumps(params).encode(), "application/json"
+        request = Request(
+            f"https://api.telegram.org/bot{self.token}/{method}",
+            data=body,
+            headers={"Content-Type": content_type},
         )
-    except Exception:
-        pass
-
-async def ask_for_proof_1(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query = update.callback_query
-    await query.answer()
-    chat_id = query.message.chat_id
-    
-    await clean_previous_messages(context, chat_id)
-    
-    msg = await context.bot.send_message(chat_id=chat_id, text="📤 Upload your SMS confirmation screenshot for Task 1.")
-    context.user_data["msgs_to_delete"].append(msg.message_id)
-    return WAIT_PROOF_1
-
-async def receive_proof_1(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    user = update.effective_user
-    photo = update.message.photo[-1]
-    network = context.user_data.get('network', 'unknown')
-    chat_id = update.effective_chat.id
-
-    for admin_id in ADMIN_IDS:
         try:
-            await context.bot.send_photo(
-                chat_id=admin_id,
-                photo=photo.file_id,
-                caption=f"📸 TASK 1 PROOF from {user.full_name} (@{user.username})\nNetwork: {network}",
+            try:
+                response = urlopen(request, timeout=params.get("timeout", 0) + 10)
+            except HTTPError as error:
+                response = error  # Telegram returns its error details as JSON.
+            with response:
+                status = response.status
+                payload = json.load(response)
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            # Network exceptions may include the requested URL and bot token.
+            raise ApiError(0, f"{method}: {type(error).__name__}") from None
+        if not payload.get("ok"):
+            description = str(payload.get("description", "Telegram API error"))
+            raise ApiError(
+                payload.get("error_code", status),
+                description.replace(self.token, "[redacted]"),
+                payload.get("parameters", {}).get("retry_after", 0),
             )
-        except Exception as e:
-            logger.error(f"Failed to send proof to admin {admin_id}: {e}")
+        return payload["result"]
 
-    await clean_previous_messages(context, chat_id)
-    
-    msg = await update.message.reply_text("⏳ Verifying Task 1 submission... Please wait.")
-    await asyncio.sleep(5)
-    try:
-        await msg.edit_text("⏳ Verifying Task 1... Cross-checking with network provider.")
-    except Exception:
-        pass
-    await asyncio.sleep(5)
 
-    if network == "mtn":
-        task_2_url = MTN_TASK_2
-    elif network == "glo":
-        task_2_url = GLO_TASK_2
-    else:
-        task_2_url = AIRTEL_TASK_2
+def pause_on_transient(error, backoff):
+    if error.code not in (0, 429) and error.code < 500:
+        raise error
+    wait = max(error.retry_after, backoff)
+    logging.warning("Telegram error %s (%s). Retrying in %ss.", error.code, error.description, wait)
+    time.sleep(wait)
+    return min(backoff * 2, 30)
 
-    keyboard = [[InlineKeyboardButton("🚀 COMPLETE BONUS TASK TO VERIFY INSTANTLY", callback_data="start_task_2")]]
-    
-    msg = await update.message.reply_text(
-        "⚠️ Verification Pending: High traffic detected on Task 1.\n\n"
-        "To bypass the queue and secure your reward instantly, you must complete this quick Bonus Task (Task 2).",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-    context.user_data["msgs_to_delete"].append(msg.message_id)
-    return SHOW_OFFER_2
 
-async def start_task_2(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query = update.callback_query
-    await query.answer()
-    chat_id = query.message.chat_id
-    
-    network = context.user_data.get("network", "unknown")
-    
-    if network == "mtn":
-        offer_url = MTN_TASK_2
-    elif network == "glo":
-        offer_url = GLO_TASK_2
-    else:
-        offer_url = AIRTEL_TASK_2
+def get_channel(api, reference, handle_requests):
+    bot = api("getMe")
+    channel = api("getChat", chat_id=reference)
+    if channel["type"] != "channel":
+        raise SystemExit("CHANNEL_ID must identify a Telegram channel.")
+    member = api("getChatMember", chat_id=channel["id"], user_id=bot["id"])
+    if member["status"] != "administrator" or not member.get("can_restrict_members"):
+        raise SystemExit("Add this bot as a channel admin and grant it Ban Users permission.")
+    if handle_requests and not member.get("can_invite_users"):
+        raise SystemExit("Grant Invite Users permission to receive and approve join requests.")
+    if api("getWebhookInfo").get("url"):
+        raise SystemExit("A webhook is configured. Disconnect the previous webhook before polling.")
+    logging.info("Starting @%s for channel %s (%s), AUTO_APPROVE_REQUESTS=%s",
+                 bot["username"], channel["title"], channel["id"], str(handle_requests).lower())
+    return bot["id"], channel["id"]
 
-    await clean_previous_messages(context, chat_id)
 
-    keyboard = [[InlineKeyboardButton("👉 START TASK 2 NOW", url=offer_url)]]
-    msg = await context.bot.send_message(
-        chat_id=chat_id,
-        text="⚠️ Note: Same as before, ensure you have airtime balance to verify.\n\nClick the button below to open your Task 2 link:",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-    context.user_data["msgs_to_delete"].append(msg.message_id)
+def read_checkpoint(db, bot_id, channel_id):
+    # Refuse to apply another channel's pending bans if configuration changes.
+    with db:
+        db.execute("""CREATE TABLE IF NOT EXISTS polling (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            bot_id INTEGER NOT NULL, channel_id INTEGER NOT NULL,
+            next_offset INTEGER NOT NULL DEFAULT 0, saved_at REAL NOT NULL DEFAULT 0
+        )""")
+        db.execute("INSERT OR IGNORE INTO polling(singleton,bot_id,channel_id) VALUES(1,?,?)",
+                   (bot_id, channel_id))
+    row = db.execute("SELECT bot_id,channel_id,next_offset,saved_at FROM polling").fetchone()
+    if (row[0], row[1]) != (bot_id, channel_id):
+        raise SystemExit("DB_PATH belongs to a different bot or channel. Choose its correct database.")
+    # Telegram retains updates for 24 hours and can randomize IDs after an idle week.
+    return row[2] if time.time() - row[3] < 86400 else 0
 
-    asyncio.create_task(countdown_offer_2(context, chat_id, offer_url))
-    return SHOW_OFFER_2
 
-async def countdown_offer_2(context: ContextTypes.DEFAULT_TYPE, chat_id: int, url: str):
-    keyboard = [[InlineKeyboardButton("🚀 Go to Task 2 Link", url=url)]]
-    msg = await context.bot.send_message(
-        chat_id=chat_id,
-        text="⏳ Bonus Task Ending Soon:\nTime remaining: 30s",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-    context.user_data["msgs_to_delete"].append(msg.message_id)
-    
-    for i in range(29, -1, -1):
-        await asyncio.sleep(1)
+def receive_updates(worker, api, gate, offset, allowed, batch_size, caught_up):
+    # Only the network read runs on this thread. Handle callbacks, timers and
+    # all SQLite writes serially so a verification and a ban cannot race.
+    future = worker.submit(api, "getUpdates", offset=offset, allowed_updates=allowed,
+                           timeout=2, limit=batch_size)
+    while caught_up and not future.done():
+        due = gate.db.execute("SELECT MIN(next_try) FROM attempts").fetchone()[0]
+        delay = max(0, due - gate.now()) if due is not None else None
+        ready, _ = wait([future], timeout=delay)
+        if ready:
+            break
+        gate.expire()
+    return future.result()
+
+
+def poll(db, api, gate, offset, worker):
+    allowed = ["message", "chat_member", "chat_join_request", "callback_query"]
+    batch_size = 20
+    backoff = 1
+    caught_up = False
+    while True:
         try:
-            await msg.edit_text(text=f"⏳ Bonus Task Ending Soon:\nTime remaining: {i}s", reply_markup=InlineKeyboardMarkup(keyboard))
-        except Exception:
-            break 
+            updates = receive_updates(worker, api, gate, offset, allowed, batch_size, caught_up)
+            if not updates and offset:
+                # This poll acknowledged the previous batch server-side.
+                with db:
+                    db.execute("UPDATE polling SET next_offset=0")
+                offset = 0
+            for update in updates:
+                gate.handle(update)
+                next_offset = update["update_id"] + 1
+                with db:
+                    db.execute("UPDATE polling SET next_offset=?, saved_at=?",
+                               (next_offset, time.time()))
+                offset = next_offset
+            caught_up = caught_up or len(updates) < batch_size
+            if caught_up:
+                gate.expire()
+            backoff = 1
+        except ApiError as error:
+            if error.code == 409:
+                raise SystemExit(f"Telegram polling conflict (409): {error.description}") from None
+            caught_up = False
+            backoff = pause_on_transient(error, backoff)
 
-    keyboard_done = [[InlineKeyboardButton("📸 I HAVE COMPLETED TASK 2", callback_data="done_task_2")]]
-    try:
-        await msg.edit_text(
-            text="⏰ Time is up!\n\nIf you have the SMS confirmation for Task 2, click below.",
-            reply_markup=InlineKeyboardMarkup(keyboard_done),
-        )
-    except Exception:
-        pass
 
-async def ask_for_proof_2(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query = update.callback_query
-    await query.answer()
-    chat_id = query.message.chat_id
-    
-    await clean_previous_messages(context, chat_id)
-    
-    msg = await context.bot.send_message(chat_id=chat_id, text="📤 Upload your SMS confirmation screenshot for Task 2.")
-    context.user_data["msgs_to_delete"].append(msg.message_id)
-    return WAIT_PROOF_2
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    token = os.getenv("BOT_TOKEN", "").strip()
+    reference = os.getenv("CHANNEL_ID", "").strip()
+    invite = os.getenv("INVITE_LINK", "").strip()
+    approval = os.getenv("AUTO_APPROVE_REQUESTS", "false").strip().lower()
+    if approval not in {"true", "false"}:
+        raise SystemExit("AUTO_APPROVE_REQUESTS must be true or false.")
+    handle_requests = approval == "true"
+    if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
+        raise SystemExit("Set BOT_TOKEN to the token from BotFather.")
+    if re.fullmatch(r"-100[0-9]+", reference):
+        reference = int(reference)
+    elif not re.fullmatch(r"@[A-Za-z0-9_]+", reference):
+        raise SystemExit("Set CHANNEL_ID to the channel's numeric -100… ID or public @username.")
+    if invite and not re.fullmatch(r"https://t\.me/(?:\+|joinchat/)?[A-Za-z0-9_-]+", invite):
+        raise SystemExit("INVITE_LINK must be a Telegram channel invite or public channel URL.")
 
-async def receive_proof_2(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    user = update.effective_user
-    photo = update.message.photo[-1]
-    network = context.user_data.get('network', 'unknown')
-    chat_id = update.effective_chat.id
-
-    for admin_id in ADMIN_IDS:
+    api = Telegram(token)
+    backoff = 1
+    while True:
         try:
-            await context.bot.send_photo(
-                chat_id=admin_id,
-                photo=photo.file_id,
-                caption=f"📸 TASK 2 PROOF from {user.full_name} (@{user.username})\nNetwork: {network}",
-            )
-        except Exception as e:
-            logger.error(f"Failed to send proof to admin {admin_id}: {e}")
-
-    await clean_previous_messages(context, chat_id)
-
-    await update.message.reply_text("✅ Both tasks received! We are finalizing your reward...")
-    await asyncio.sleep(2)
-
-    await update.message.reply_text("🎁 Congratulations! You qualify for a reward.\n\nWhich gift do you prefer?")
-    keyboard = [
-        [
-            InlineKeyboardButton("💰 Cash up to ₦10,000", callback_data="gift_cash"),
-            InlineKeyboardButton("📱 Airtime worth ₦10,000", callback_data="gift_airtime"),
-        ]
-    ]
-    await update.message.reply_text("Choose your reward 👇", reply_markup=InlineKeyboardMarkup(keyboard))
-    return SELECT_GIFT
-
-async def gift_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query = update.callback_query
-    await query.answer()
-
-    choice = "Cash" if query.data == "gift_cash" else "Airtime"
-    context.user_data["gift"] = choice
-
+            bot_id, channel_id = get_channel(api, reference, handle_requests)
+            break
+        except ApiError as error:
+            backoff = pause_on_transient(error, backoff)
+    db = sqlite3.connect(os.getenv("DB_PATH", "verify_gate.sqlite3"))
     try:
-        await query.edit_message_text(
-            f"🎁 You chose {choice}.\n\n"
-            "Please share your mobile number so we can credit your reward."
-        )
-    except telegram.error.BadRequest:
-        pass
+        offset = read_checkpoint(db, bot_id, channel_id)
+        gate = Gate(db, api, channel_id, invite, time.time, handle_requests=handle_requests)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            poll(db, api, gate, offset, worker)
+    finally:
+        db.close()
 
-    contact_button = KeyboardButton("📞 Share my number", request_contact=True)
-    reply_markup = ReplyKeyboardMarkup([[contact_button]], one_time_keyboard=True, resize_keyboard=True)
-    await query.message.reply_text("Tap the button below to share your number 👇", reply_markup=reply_markup)
-    return WAIT_CONTACT
-
-async def receive_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    contact = update.message.contact
-    phone = contact.phone_number if contact else "not provided"
-
-    for admin_id in ADMIN_IDS:
-        try:
-            await context.bot.send_message(
-                chat_id=admin_id,
-                text=f"📞 CONTACT from {update.effective_user.full_name}:\n"
-                     f"Phone: {phone}\n"
-                     f"Gift: {context.user_data.get('gift', 'unknown')}",
-            )
-        except Exception as e:
-            logger.error(f"Failed to send contact to admin {admin_id}: {e}")
-
-    # Remove the reply keyboard (Share Button) immediately
-    await update.message.reply_text(
-        "✅ Thank you! Your details have been received.\n\n"
-        "⏳ We will verify your submission within 24 hours. "
-        "You will receive a confirmation message once your reward is processed.",
-        reply_markup=ReplyKeyboardRemove()
-    )
-
-    job_queue = context.application.job_queue
-    job_queue.run_once(
-        send_2hr_reminder,
-        when=2 * 3600,  # 2 hours
-        chat_id=update.effective_chat.id,
-        name=f"reminder_{update.effective_chat.id}",
-    )
-    return ConversationHandler.END
-
-# ---------- REMINDER JOBS ----------
-async def trigger_reminder(chat_id, context):
-    try:
-        # 1. "hi,"
-        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
-        await asyncio.sleep(1)
-        await context.bot.send_message(chat_id=chat_id, text="hi,")
-        await asyncio.sleep(2)
-
-        # 2. "hello,"
-        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
-        await context.bot.send_message(chat_id=chat_id, text="hello,")
-        await asyncio.sleep(2)
-
-        # 3. "you have one more change"
-        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
-        await context.bot.send_message(chat_id=chat_id, text="you have one more change")
-        await asyncio.sleep(2)
-
-        # 4. "verify your number now."
-        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
-        await context.bot.send_message(chat_id=chat_id, text="verify your number now.")
-        await asyncio.sleep(2)
-
-        # 5. Send the image with the button
-        await context.bot.send_photo(
-            chat_id=chat_id,
-            photo=REMINDER_IMAGE_URL,
-            caption="💰 We give away a total of NGN1,000,000 daily!\n\nEnter for a chance to win now for free. No charges apply.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🚀 Start New Mission", callback_data="restart_mission")]])
-        )
-    except Exception as e:
-        logger.error(f"Failed to send reminder: {e}")
-
-async def send_2hr_reminder(context: ContextTypes.DEFAULT_TYPE):
-    job = context.job
-    await trigger_reminder(job.chat_id, context)
-
-async def cmd_test_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Testing the reminder now...")
-    await trigger_reminder(update.effective_chat.id, context)
-
-async def daily_broadcast(context: ContextTypes.DEFAULT_TYPE):
-    users = load_users()
-    logger.info(f"Starting daily broadcast to {len(users)} users.")
-    
-    for user_id in users:
-        try:
-            await trigger_reminder(user_id, context)
-            await asyncio.sleep(0.1)
-        except Exception:
-            pass
-
-# ---------- ERROR HANDLER ----------
-async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Log the error and optionally notify the user."""
-    if isinstance(context.error, telegram.error.Conflict):
-        logger.warning("⚠️ 409 Conflict: Two bot instances are running! Please stop the extra bot.")
-    else:
-        logger.error(msg="Exception while handling an update:", exc_info=context.error)
-
-# ---------- MAIN ----------
-def main() -> None:
-    if not BOT_TOKEN:
-        logger.error("BOT_TOKEN environment variable is missing!")
-        return
-        
-    application = Application.builder().token(BOT_TOKEN).build()
-
-    user_conv = ConversationHandler(
-        entry_points=[
-            CommandHandler("start", start),
-            CallbackQueryHandler(start_mission_from_reminder, pattern="^restart_mission$")
-        ],
-        states={
-            SELECT_NETWORK: [CallbackQueryHandler(network_chosen, pattern="^net_")],
-            SHOW_OFFER_1: [CallbackQueryHandler(ask_for_proof_1, pattern="^done_task_1$")],
-            WAIT_PROOF_1: [MessageHandler(filters.PHOTO, receive_proof_1)],
-            SHOW_OFFER_2: [CallbackQueryHandler(start_task_2, pattern="^start_task_2$"), CallbackQueryHandler(ask_for_proof_2, pattern="^done_task_2$")],
-            WAIT_PROOF_2: [MessageHandler(filters.PHOTO, receive_proof_2)],
-            SELECT_GIFT: [CallbackQueryHandler(gift_chosen, pattern="^gift_")],
-            WAIT_CONTACT: [MessageHandler(filters.CONTACT, receive_contact)],
-        },
-        fallbacks=[CommandHandler("cancel", lambda u, c: ConversationHandler.END)],
-    )
-
-    application.add_handler(user_conv)
-    application.add_handler(CommandHandler("test_reminder", cmd_test_reminder))
-    
-    # Register the error handler to catch 409 Conflicts gracefully
-    application.add_error_handler(error_handler)
-
-    job_queue = application.job_queue
-    if job_queue:
-        job_queue.run_repeating(daily_broadcast, interval=86400, first=60)
-
-    logger.info("Bot is running...")
-    application.run_polling()
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except ApiError as error:
+        raise SystemExit(f"Telegram API error {error.code}: {error.description}") from None
